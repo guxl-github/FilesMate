@@ -5,6 +5,7 @@
 //!   a normal-token operation fails with `Access Denied`, without running the
 //!   main UI process elevated by default.
 
+use fm_contracts::{LocatedFile, OperationKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,11 +24,11 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
         System::Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
+            GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
             WaitForSingleObject,
         },
         UI::{
@@ -174,18 +175,19 @@ pub fn relaunch_as_admin(owner_hwnd: isize, initial_dir: Option<&Path>) -> Resul
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ElevatedOp {
     Copy {
-        sources: Vec<PathBuf>,
-        target_dir: PathBuf,
+        sources: Vec<LocatedFile>,
+        target_dir: LocatedFile,
     },
     Move {
-        sources: Vec<PathBuf>,
-        target_dir: PathBuf,
+        sources: Vec<LocatedFile>,
+        target_dir: LocatedFile,
     },
     Recycle {
-        sources: Vec<PathBuf>,
+        // Keep the pre-prompt identities in the digest-bound request.
+        sources: Vec<LocatedFile>,
     },
     DeletePermanent {
-        sources: Vec<PathBuf>,
+        sources: Vec<LocatedFile>,
     },
     Rename {
         source: PathBuf,
@@ -212,12 +214,76 @@ impl ElevatedOp {
         }
     }
 
+    pub fn batch(&self) -> Option<&[LocatedFile]> {
+        match self {
+            Self::Copy { sources, .. } | Self::Move { sources, .. }
+            | Self::Recycle { sources } | Self::DeletePermanent { sources } => Some(sources),
+            Self::Rename { .. } | Self::Create { .. } => None,
+        }
+    }
+
+    /// No filesystem calls here. The UI must not probe disks or network shares.
+    pub fn valid_capture(&self) -> bool {
+        use std::path::{Component, Prefix};
+        fn captured(file: &LocatedFile) -> bool {
+            let path = &file.path;
+            file.id.volume != 0 && file.id.object != 0 && path.is_absolute()
+                && path.to_str().is_some_and(|name| !name.contains('\0'))
+                && !path.components().any(|c| c == Component::ParentDir)
+                && matches!(path.components().next(), Some(Component::Prefix(p))
+                    if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        }
+        let Some(items) = self.batch() else { return true; };
+        if items.is_empty() || items.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut paths = std::collections::HashSet::new();
+        for f in items {
+            if !captured(f) || f.path.file_name().is_none() || !ids.insert(f.id)
+                || !paths.insert(&f.path) {
+                return false;
+            }
+        }
+        match self {
+            Self::Copy { target_dir, .. } | Self::Move { target_dir, .. } =>
+                captured(target_dir) && !ids.contains(&target_dir.id),
+            _ => true,
+        }
+    }
+
+    /// Called off the UI thread on both sides of the single UAC prompt.
+    fn local_batch(&self) -> bool {
+        self.valid_capture() && self.batch().is_none_or(|items| items.iter().all(|f|
+            crate::source_snapshot::local_fixed_path(&f.path))) && match self {
+            Self::Copy { target_dir, .. } | Self::Move { target_dir, .. } =>
+                crate::source_snapshot::local_fixed_path(&target_dir.path),
+            _ => true,
+        }
+    }
+
+    // Avoid asking for consent for a stale selection. Permission errors are
+    // expected here. The worker checks all identities again after approval.
+    fn ready_for_prompt(&self) -> bool {
+        fn unchanged(f: &LocatedFile) -> bool {
+            match crate::locate(&f.path) {
+                Ok(now) => now.id == f.id,
+                Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+            }
+        }
+        self.local_batch() && self.batch().is_none_or(|items| items.iter().all(unchanged))
+            && match self {
+                Self::Copy { target_dir, .. } | Self::Move { target_dir, .. } => unchanged(target_dir),
+                _ => true,
+            }
+    }
+
     pub fn item_count(&self) -> usize {
         match self {
             Self::Copy { sources, .. }
             | Self::Move { sources, .. }
-            | Self::Recycle { sources }
             | Self::DeletePermanent { sources } => sources.len(),
+            Self::Recycle { sources } => sources.len(),
             Self::Rename { .. } | Self::Create { .. } => 1,
         }
     }
@@ -225,12 +291,10 @@ impl ElevatedOp {
     pub fn target_hint(&self) -> String {
         match self {
             Self::Copy { target_dir, .. } | Self::Move { target_dir, .. } => {
-                target_dir.display().to_string()
+                target_dir.path.display().to_string()
             }
-            Self::Recycle { sources } | Self::DeletePermanent { sources } => sources
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            Self::Recycle { sources } | Self::DeletePermanent { sources } => sources.first()
+                .map(|file| file.path.display().to_string()).unwrap_or_default(),
             Self::Rename { source, new_name } => {
                 format!("{} → {new_name}", source.display())
             }
@@ -242,20 +306,23 @@ impl ElevatedOp {
         let mut out = Vec::new();
         match self {
             Self::Copy { sources, target_dir } | Self::Move { sources, target_dir } => {
-                out.push(target_dir.clone());
-                for s in sources {
-                    if let Some(p) = s.parent() {
-                        out.push(p.to_path_buf());
+                out.push(target_dir.path.clone());
+                for file in sources {
+                    if let Some(name) = file.path.file_name() {
+                        out.push(target_dir.path.join(name));
                     }
-                    out.push(s.clone());
+                    if let Some(parent) = file.path.parent() {
+                        out.push(parent.to_path_buf());
+                    }
+                    out.push(file.path.clone());
                 }
             }
             Self::Recycle { sources } | Self::DeletePermanent { sources } => {
-                for s in sources {
-                    if let Some(p) = s.parent() {
-                        out.push(p.to_path_buf());
+                for file in sources {
+                    if let Some(parent) = file.path.parent() {
+                        out.push(parent.to_path_buf());
                     }
-                    out.push(s.clone());
+                    out.push(file.path.clone());
                 }
             }
             Self::Rename { source, new_name } => {
@@ -278,6 +345,38 @@ impl ElevatedOp {
 pub struct ElevatedOutcome {
     pub succeeded: usize,
     pub failed: Vec<String>,
+}
+
+// A normal process exit (including zero) is never a file receipt. Only the
+// one-shot worker returns this acknowledgement after verifying every item.
+// Unlike a file under TEMP, its exit status crosses the token boundary even
+// when the caller cannot read a receipt created by the elevated account.
+const VERIFIED_BATCH: i32 = 0x464d4254;
+
+#[derive(Serialize, Deserialize)]
+struct HelperReceipt {
+    request: String,
+    outcome: ElevatedOutcome,
+}
+
+fn worker_result(
+    op: &ElevatedOp, digest: &str, exit: Option<u32>, receipt: Option<&[u8]>,
+) -> Result<ElevatedOutcome, String> {
+    if exit == Some(VERIFIED_BATCH as u32)
+        && let Some(sources) = op.batch()
+        && !sources.is_empty()
+    {
+        return Ok(ElevatedOutcome { succeeded: sources.len(), failed: vec![] });
+    }
+    let entry = receipt.and_then(|bytes| serde_json::from_slice::<HelperReceipt>(bytes).ok())
+        .filter(|entry| entry.request == digest && match exit {
+            None => true,
+            Some(0) => entry.outcome.failed.is_empty(),
+            Some(1) => !entry.outcome.failed.is_empty(),
+            _ => false,
+        })
+        .ok_or("operation.permission.unconfirmed")?;
+    Ok(entry.outcome)
 }
 
 fn request_digest(bytes: &[u8]) -> String {
@@ -325,6 +424,9 @@ fn approved_operation(bytes: &[u8], expected_digest: &str) -> Result<ElevatedOp,
 /// Spawn a one-shot UAC-elevated worker (`--elevated-file-op`) and wait for its
 /// completion receipt. Always call on a background worker thread.
 pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOutcome, String> {
+    if !op.ready_for_prompt() {
+        return Err("operation.permission.unavailable".into());
+    }
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
     let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
@@ -347,10 +449,11 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
     let _cleanup = TempCleanup(op_path.clone(), out_path.clone());
 
     // Bind the approved operation to the arguments passed through the UAC prompt.
+    let digest = request_digest(&bytes);
     let params = format!(
         "--elevated-file-op {} {}",
         quote_arg(&op_path.to_string_lossy()),
-        request_digest(&bytes)
+        digest
     );
     let exe_w = wide_null(exe.as_os_str());
     let params_w = wide_null(OsStr::new(&params));
@@ -370,45 +473,32 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
         ..Default::default()
     };
 
-    if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
-        let last = std::io::Error::last_os_error();
-        if last.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) {
+    if let Err(error) = unsafe { ShellExecuteExW(&mut sei) } {
+        if error.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
             return Err("已取消管理员授权".into());
         }
-        return Err(format!("管理员授权失败：{last}"));
+        return Err(format!("管理员授权失败：{error}"));
     }
 
     let proc_handle = sei.hProcess;
-    if !proc_handle.is_invalid() {
-        // Wait up to 5 minutes for large elevated copy/move operations.
-        let mut waited_ms = 0u32;
-        const MAX_WAIT_MS: u32 = 300_000;
-        loop {
-            let status = unsafe { WaitForSingleObject(proc_handle, 150) };
-            if status == WAIT_OBJECT_0 {
-                break;
-            }
-            if status != WAIT_TIMEOUT {
-                break;
-            }
-            waited_ms = waited_ms.saturating_add(150);
-            if waited_ms >= MAX_WAIT_MS {
-                let _ = unsafe { CloseHandle(proc_handle) };
-                return Err("管理员操作执行超时，请检查目标目录结果".into());
-            }
-        }
-        let _ = unsafe { CloseHandle(proc_handle) };
+    // A large copy can legitimately outlive a UI timeout. Do not discard its
+    // receipt, unlock a second writer, or ask again while the helper is alive.
+    if proc_handle.is_invalid() {
+        return Err("operation.permission.unconfirmed".into());
     }
-
-    let out_bytes = read_exchange_file(&out_path)
-        .map_err(|_| "管理员执行进程未返回结果，请检查目标位置".to_string())?;
-    let outcome: ElevatedOutcome =
-        serde_json::from_slice(&out_bytes).map_err(|e| format!("无法解析管理员执行结果：{e}"))?;
-    Ok(outcome)
+    let status = unsafe { WaitForSingleObject(proc_handle, u32::MAX) };
+    let mut code = 0;
+    let exit = unsafe { GetExitCodeProcess(proc_handle, &mut code) }.ok().map(|_| code);
+    let _ = unsafe { CloseHandle(proc_handle) };
+    if status != WAIT_OBJECT_0 {
+        return Err("operation.permission.unconfirmed".into());
+    }
+    let receipt = read_exchange_file(&out_path).ok();
+    worker_result(op, &digest, exit, receipt.as_deref())
 }
 
 /// Early CLI entry point for `--elevated-file-op <op_path> <request_sha256>`.
-pub fn run_helper_if_requested() -> Option<i32> {
+pub fn run_helper_if_requested(transfer: TransferExecutor) -> Option<i32> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let idx = args.iter().position(|a| a == "--elevated-file-op")?;
     let [op_path, digest] = &args[idx + 1..] else {
@@ -421,25 +511,26 @@ pub fn run_helper_if_requested() -> Option<i32> {
     if !is_elevated() || !path.is_absolute() {
         return Some(2);
     }
-    Some(execute_helper(path, digest))
+    Some(execute_helper(path, digest, transfer))
 }
 
-fn execute_helper(op_path: &Path, digest: &str) -> i32 {
-    let outcome = match read_exchange_file(op_path)
-        .map_err(|e| format!("无法读取已授权的文件操作：{e}"))
-        .and_then(|bytes| approved_operation(&bytes, digest))
-    {
-        Ok(op) => execute_op(&op),
-        Err(error) => ElevatedOutcome {
-            succeeded: 0,
-            failed: vec![error],
-        },
-    };
-    let Ok(bytes) = serde_json::to_vec(&outcome) else { return 2 };
-    if write_exchange_file(&op_path.with_extension("receipt"), &bytes).is_err() {
-        return 2;
-    }
-    if outcome.failed.is_empty() { 0 } else { 1 }
+// The application passes the ordinary verified transfer coordinator. Keeping
+// the dependency in this direction avoids a separate path-only copy engine.
+pub type TransferExecutor = fn(OperationKind, &[LocatedFile], &LocatedFile) -> ElevatedOutcome;
+
+fn execute_helper(op_path: &Path, digest: &str, transfer: TransferExecutor) -> i32 {
+    let Some(op) = read_exchange_file(op_path).ok()
+        .and_then(|bytes| approved_operation(&bytes, digest).ok())
+    else { return 2; };
+    let outcome = dispatch_authorized(&op, transfer);
+    let complete = outcome.failed.is_empty();
+    let verified = complete && op.batch().is_some_and(|batch| {
+        !batch.is_empty() && outcome.succeeded == batch.len()
+    });
+    let receipt = HelperReceipt { request: digest.to_owned(), outcome };
+    let written = serde_json::to_vec(&receipt).ok().is_some_and(|bytes|
+        write_exchange_file(&op_path.with_extension("receipt"), &bytes).is_ok());
+    if verified { VERIFIED_BATCH } else if !written { 2 } else if complete { 0 } else { 1 }
 }
 
 fn valid_leaf_name(name: &str) -> Result<(), String> {
@@ -455,94 +546,76 @@ fn valid_leaf_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() {
-        return Err("暂不支持提权复制符号链接".into());
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+// Keep the selected parent and its ancestors stable through a destructive
+// call. Never follow a replacement junction on the way to a protected item.
+fn delete_parents(file: &LocatedFile) -> Option<Vec<std::fs::File>> {
+    let mut chain = Vec::new();
+    let parent = file.path.parent()?;
+    for path in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if chain.len() >= 64 { return None; }
+        let lease = crate::directory_lease(path).ok()?;
+        if std::fs::symlink_metadata(path).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return None;
         }
-        Ok(())
-    } else {
-        std::fs::copy(src, dst).map_err(|e| e.to_string())?;
-        Ok(())
+        chain.push(lease);
     }
+    crate::verify(file).ok()?;
+    Some(chain)
 }
 
-fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_recursive(src, dst)?;
-            let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-            if meta.is_dir() {
-                std::fs::remove_dir_all(src).map_err(|e| e.to_string())?;
-            } else {
-                std::fs::remove_file(src).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        }
+fn permanently_delete(file: &LocatedFile) -> bool {
+    let Some(_parents) = delete_parents(file) else { return false; };
+    if !std::fs::symlink_metadata(&file.path).is_ok_and(|meta|
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0) {
+        return false;
     }
+    crate::mutations::delete_permanently(file, &fm_contracts::Cancel::default()).is_ok()
+        && matches!(std::fs::symlink_metadata(&file.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn recycle_with_shell(path: &Path) -> Result<(), String> {
-    let file = crate::locate(path).map_err(|error| error.to_string())?;
-    crate::mutations::recycle(&file, &fm_contracts::Cancel::default())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+// Do not locate a new object by name after the UAC prompt. RecycleItem
+// checks the captured identity again immediately before the Shell call.
+fn recycle_with_shell(file: &LocatedFile) -> Option<crate::mutations::Recycled> {
+    if !file.path.is_absolute() || file.path.parent().is_none()
+        || file.id.volume == 0 || file.id.object == 0
+        || crate::verify(file).is_err()
+    {
+        return None;
+    }
+    let _parents = delete_parents(file)?;
+    let item = crate::mutations::recycle(file, &fm_contracts::Cancel::default()).ok()?;
+    (item.file.id == file.id && crate::verify(&item.file).is_ok()
+        && matches!(std::fs::symlink_metadata(&file.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .then_some(item)
 }
 
-pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
+/// Execute exactly one confirmed request. A failed operation never re-enters UAC.
+pub fn dispatch_authorized(op: &ElevatedOp, transfer: TransferExecutor) -> ElevatedOutcome {
     let mut out = ElevatedOutcome::default();
+    if !op.local_batch() {
+        out.failed.push("operation.permission.unavailable".into());
+        return out;
+    }
     match op {
-        ElevatedOp::Copy { sources, target_dir } => {
-            for src in sources {
-                let Some(name) = src.file_name() else {
-                    out.failed.push(format!("无效源路径：{}", src.display()));
-                    continue;
-                };
-                let dst = target_dir.join(name);
-                match copy_recursive(src, &dst) {
-                    Ok(()) => out.succeeded += 1,
-                    Err(e) => out.failed.push(format!("{}：{e}", src.display())),
-                }
-            }
-        }
-        ElevatedOp::Move { sources, target_dir } => {
-            for src in sources {
-                let Some(name) = src.file_name() else {
-                    out.failed.push(format!("无效源路径：{}", src.display()));
-                    continue;
-                };
-                let dst = target_dir.join(name);
-                match move_entry(src, &dst) {
-                    Ok(()) => out.succeeded += 1,
-                    Err(e) => out.failed.push(format!("{}：{e}", src.display())),
-                }
-            }
-        }
+        ElevatedOp::Copy { sources, target_dir } => return transfer(OperationKind::Copy, sources, target_dir),
+        ElevatedOp::Move { sources, target_dir } => return transfer(OperationKind::Move, sources, target_dir),
         ElevatedOp::Recycle { sources } => {
             for src in sources {
-                match recycle_with_shell(src) {
-                    Ok(()) => out.succeeded += 1,
-                    Err(e) => out.failed.push(format!("{}：{e}", src.display())),
+                if recycle_with_shell(src).is_some() {
+                    out.succeeded += 1;
+                } else {
+                    // The host localizes the result. Do not imply a missing
+                    // receipt means that the operation can safely be replayed.
+                    out.failed.push(src.path.display().to_string());
                 }
             }
         }
         ElevatedOp::DeletePermanent { sources } => {
-            for src in sources {
-                let res = match std::fs::symlink_metadata(src) {
-                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(src),
-                    Ok(_) => std::fs::remove_file(src),
-                    Err(e) => Err(e),
-                };
-                match res {
-                    Ok(()) => out.succeeded += 1,
-                    Err(e) => out.failed.push(format!("{}：{e}", src.display())),
+            for file in sources {
+                if permanently_delete(file) {
+                    out.succeeded += 1;
+                } else {
+                    out.failed.push(file.path.display().to_string());
                 }
             }
         }
@@ -587,6 +660,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn permission_retry_worker_can_confirm_success_if_it_cannot_write_the_receipt() {
+        let root=std::env::temp_dir().join(format!("fm-ack-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let req=root.join("job.json");
+        let receipt=req.with_extension("receipt");
+        let path=root.join("owned-file.txt");
+        std::fs::write(&path,b"only this fixture").unwrap();
+        let op=ElevatedOp::DeletePermanent {sources:vec![crate::locate(&path).unwrap()]};
+        let bytes=serde_json::to_vec(&op).unwrap();
+        let digest=request_digest(&bytes);
+        write_exchange_file(&req,&bytes).unwrap();
+        write_exchange_file(&receipt,b"preexisting").unwrap();
+        let code=execute_helper(&req,&digest,|_,_,_|panic!());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&receipt).unwrap(),b"preexisting");
+        assert_eq!(worker_result(&op,&digest,Some(code as u32),None).unwrap().succeeded,1);
+        std::fs::remove_file(receipt).unwrap();
+        std::fs::remove_file(req).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn permission_retry_worker_acknowledgement_is_not_an_ordinary_exit() {
+        let source = LocatedFile { path: r"C:\sample.txt".into(), id: fm_contracts::FileId { volume: 1, object: 2 } };
+        let op = ElevatedOp::Recycle { sources: vec![source] };
+        for code in [None, Some(0), Some(1), Some(2), Some(0xc0000005)] {
+            assert!(worker_result(&op, "request", code, None).is_err());
+        }
+        let confirmed = worker_result(&op, "request", Some(VERIFIED_BATCH as u32), None).unwrap();
+        assert_eq!(confirmed.succeeded, 1);
+        assert!(confirmed.failed.is_empty());
+        let record = serde_json::to_vec(&HelperReceipt { request: "request".into(), outcome: confirmed }).unwrap();
+        assert!(worker_result(&op, "other", None, Some(&record)).is_err());
+        assert!(worker_result(&op, "request", Some(1), Some(&record)).is_err());
+        assert_eq!(worker_result(&op, "request", None, Some(&record)).unwrap().succeeded, 1);
+    }
+
+    #[test]
+    fn permission_retry_batch_requires_bound_local_identities() {
+        let file = LocatedFile { path: r"C:\file".into(), id: fm_contracts::FileId { volume: 1, object: 2 } };
+        let bad = |paths| !ElevatedOp::DeletePermanent { sources: paths }.valid_capture();
+        assert!(bad(vec![]));
+        assert!(bad(vec![file.clone(), file.clone()]));
+        for path in [r"C:\", r"\\server\share\x", r"..\file", r"C:\one\..\file"] {
+            assert!(bad(vec![LocatedFile { path: path.into(), ..file.clone() }]));
+        }
+        let op = ElevatedOp::Move {
+            sources: vec![file.clone()],
+            target_dir: LocatedFile { path: r"D:\".into(), id: fm_contracts::FileId { volume: 3, object: 4 } },
+        };
+        assert!(op.valid_capture());
+        let approved = request_digest(&serde_json::to_vec(&op).unwrap());
+        let mut changed = op;
+        if let ElevatedOp::Move { target_dir, .. } = &mut changed { target_dir.id.object += 1; }
+        assert!(approved_operation(&serde_json::to_vec(&changed).unwrap(), &approved).is_err());
+    }
+
+    fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
+        dispatch_authorized(op, |_,_,_| panic!("transfers must use the verified coordinator"))
+    }
+
+    #[test]
     fn access_denied_classifier_recognizes_windows_and_localized_errors() {
         assert!(is_access_denied_error("Access is denied. (os error 5)"));
         assert!(is_access_denied_error("拒绝访问。 (os error 5)"));
@@ -594,6 +729,53 @@ mod tests {
         assert!(is_access_denied_error("权限不足，无法删除"));
         assert!(!is_access_denied_error("The process cannot access the file because it is being used by another process. (os error 32)"));
         assert!(!is_access_denied_error("已取消"));
+    }
+
+    #[test]
+    fn recycle_access_retry_binds_the_approved_identity_and_refuses_a_replacement() {
+        let root = std::env::temp_dir().join(format!("fm-uac-recycle-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("sample.exe");
+        let original = root.join("original.exe");
+        std::fs::write(&path, b"selected").unwrap();
+        let source = crate::locate(&path).unwrap();
+        let request = ElevatedOp::Recycle { sources: vec![source.clone()] };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let digest = request_digest(&bytes);
+        assert_eq!(approved_operation(&bytes, &digest).unwrap(), request);
+        assert_eq!(request.item_count(), 1);
+        assert!(request.ready_for_prompt());
+        assert_eq!(request.affected_paths(), [root.clone(), path.clone()]);
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(!request.ready_for_prompt());
+        let other = ElevatedOp::Recycle { sources: vec![crate::locate(&path).unwrap()] };
+        assert!(approved_operation(&serde_json::to_vec(&other).unwrap(), &digest).is_err());
+        let outcome = execute_op(&request);
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, [path.display().to_string()]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&original).unwrap(), b"selected");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&original).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Windows integration, exercises the worker without requesting UAC"]
+    fn recycle_access_worker_checks_a_real_shell_receipt_and_restores_exact_item() {
+        let root = std::env::temp_dir().join(format!("fm-recycle-retry-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("authorized.exe");
+        std::fs::write(&path, b"isolated").unwrap();
+        let source = crate::locate(&path).unwrap();
+        let item = recycle_with_shell(&source).unwrap();
+        assert!(!path.exists());
+        let restored = crate::mutations::restore_recycled(&item, &path, &fm_contracts::Cancel::default()).unwrap();
+        assert_eq!(restored.id, source.id);
+        assert_eq!(std::fs::read(&path).unwrap(), b"isolated");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -620,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_op_copy_move_rename_create_work_in_isolated_temp() {
+    fn execute_op_rename_create_delete_work_in_isolated_temp() {
         let root = std::env::temp_dir().join(format!("fm-elev-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let src_dir = root.join("src");
@@ -646,26 +828,17 @@ mod tests {
         assert_eq!(rename_out.succeeded, 1);
         assert!(src_dir.join("beta.txt").exists());
 
-        let copy_out = execute_op(&ElevatedOp::Copy {
-            sources: vec![src_dir.join("beta.txt")],
-            target_dir: dst_dir.clone(),
-        });
-        assert_eq!(copy_out.succeeded, 1);
-        assert!(dst_dir.join("beta.txt").exists());
-
-        let del_out = execute_op(&ElevatedOp::DeletePermanent {
-            sources: vec![dst_dir.join("beta.txt")],
-        });
+        let approved = crate::locate(&src_dir.join("beta.txt")).unwrap();
+        let request = ElevatedOp::DeletePermanent { sources: vec![approved.clone()] };
+        let moved = dst_dir.join("beta.txt");
+        std::fs::rename(&approved.path, &moved).unwrap();
+        std::fs::write(&approved.path, "replacement").unwrap();
+        assert_eq!(execute_op(&request).succeeded, 0);
+        assert_eq!(std::fs::read(&approved.path).unwrap(), b"replacement");
+        let captured = crate::locate(&moved).unwrap();
+        let del_out = execute_op(&ElevatedOp::DeletePermanent { sources: vec![captured] });
         assert_eq!(del_out.succeeded, 1);
-        assert!(!dst_dir.join("beta.txt").exists());
-
-        let move_out = execute_op(&ElevatedOp::Move {
-            sources: vec![src_dir.join("beta.txt")],
-            target_dir: dst_dir.clone(),
-        });
-        assert_eq!(move_out.succeeded, 1);
-        assert!(!src_dir.join("beta.txt").exists());
-        assert!(dst_dir.join("beta.txt").exists());
+        assert!(!moved.exists());
 
         let bad_name = execute_op(&ElevatedOp::Rename {
             source: dst_dir.join("beta.txt"),

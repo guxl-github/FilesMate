@@ -15,7 +15,7 @@ mod shell_progress;
 use shell_progress::{shell_step, with_global_progress};
 #[path = "shell_observation.rs"]
 mod shell_observation;
-pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
+pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_ACCESS_DENIED, RECYCLE_IN_USE, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
 
 pub fn mutation_lease(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -414,6 +414,80 @@ fn shell_operation_observed(
 pub fn recycle(source: &LocatedFile, cancel: &Cancel) -> io::Result<Recycled> {
     recycle_observed(source,cancel)?.into_result()
 }
+/// Stable per-item failure for an attempted file mutation. Never infer
+/// permission to retry from an arbitrary path or translated error string.
+pub const FILE_ACCESS_DENIED: &str = "operation.permission.denied";
+
+fn denied_code(code: u32) -> bool {
+    matches!(code, 0x80270002 | 0x80270021 | 0x80270022 | 0x80070005 | 0x800702e4)
+}
+
+pub fn permission_denied(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| matches!(code, 5 | 740) || denied_code(code as u32))
+        || error.get_ref().and_then(|inner| inner.downcast_ref::<windows::core::Error>())
+            .is_some_and(|inner| denied_code(inner.code().0 as u32))
+}
+
+#[test]
+fn permission_retry_requires_a_native_denial() {
+    for code in [5, 740, 0x80270002u32 as i32, 0x80270021u32 as i32] {
+        assert!(permission_denied(&io::Error::from_raw_os_error(code)));
+    }
+    for code in [0x80070005u32, 0x80270022, 0x800702e4] {
+        assert!(permission_denied(&io::Error::other(windows::core::Error::from_hresult(HRESULT(code as i32)))));
+    }
+    for code in [2, 32, 112, 1223, 0x80270027u32 as i32] {
+        assert!(!permission_denied(&io::Error::from_raw_os_error(code)));
+    }
+    assert!(!permission_denied(&io::Error::other(r"C:\access denied\0x80270021")));
+}
+
+// RecycleItem can fail without returning an IShellItem. These HRESULTs are
+// candidates only. The coordinator must verify the source before retry is safe.
+fn recycle_refusal(hr: HRESULT, attempted: bool, cancelled: bool) -> Option<RecycleRefusal> {
+    match hr.0 as u32 {
+        // COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_ACCESS_DENIED_DEST, E_ACCESSDENIED.
+        code if attempted && denied_code(code) => Some(if cancelled {
+            RecycleRefusal::Cancelled
+        } else {
+            RecycleRefusal::AccessDenied
+        }),
+        // COPYENGINE_E_SHARING_VIOLATION_SRC and HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION).
+        // A sharing conflict is not an access denial. Never retry it elevated.
+        0x80270027 | 0x80070020 if attempted => Some(if cancelled {
+            RecycleRefusal::Cancelled
+        } else {
+            RecycleRefusal::InUse
+        }),
+        0x80270036 | 0x80270037 | 0x80270038 | 0x8027003a => Some(RecycleRefusal::Unavailable),
+        0x80270000 | 0x800704c7 => Some(RecycleRefusal::Cancelled),
+        0x80004004 if cancelled => Some(RecycleRefusal::Cancelled),
+        0x80004004 if attempted => Some(RecycleRefusal::Aborted),
+        _ => None,
+    }
+}
+
+#[test]
+fn recycle_access_hresult_requires_attempt_and_respects_cancellation() {
+    use RecycleRefusal::*;
+    for code in [0x80270002u32, 0x80270021, 0x80270022, 0x80070005, 0x800702e4] {
+        let hr = HRESULT(code as i32);
+        assert_eq!(recycle_refusal(hr, true, false), Some(AccessDenied));
+        assert_eq!(recycle_refusal(hr, true, true), Some(Cancelled));
+        assert_eq!(recycle_refusal(hr, false, false), None);
+    }
+    for code in [0x80270027u32, 0x80070020] {
+        let hr = HRESULT(code as i32);
+        assert_eq!(recycle_refusal(hr, true, false), Some(InUse));
+        assert_eq!(recycle_refusal(hr, true, true), Some(Cancelled));
+        assert_eq!(recycle_refusal(hr, false, false), None);
+        assert!(!permission_denied(&io::Error::other(windows::core::Error::from_hresult(hr))));
+    }
+    for code in [0x80270028u32, 0x80270023, 0x80004005, 0] {
+        assert_eq!(recycle_refusal(HRESULT(code as i32), true, false), None);
+    }
+}
+
 pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<ShellObservation> {
     let path = source
         .path
@@ -469,13 +543,7 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
             (Ok(()), Some(receipt.map_err(|error| error.to_string())), None)
         }
         Err(error) => {
-            let refusal = match error.code().0 as u32 {
-                0x80270036 | 0x80270037 | 0x80270038 | 0x8027003a => Some(RecycleRefusal::Unavailable),
-                0x80270000 | 0x800704c7 => Some(RecycleRefusal::Cancelled),
-                0x80004004 if cancel.is_cancelled() => Some(RecycleRefusal::Cancelled),
-                0x80004004 if attempted => Some(RecycleRefusal::Aborted),
-                _ => None,
-            };
+            let refusal = recycle_refusal(error.code(), attempted, cancel.is_cancelled());
             if !attempted && refusal.is_none() {
                 return Err(io::Error::other(error));
             }

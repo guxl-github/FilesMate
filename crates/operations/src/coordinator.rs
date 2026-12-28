@@ -22,6 +22,9 @@ mod recycle_observation;
 mod recycle_budget;
 mod cross_admission;
 mod cross_move;
+pub mod permission_history;
+mod permission_transfer;
+pub use permission_transfer::run_permission_transfer;
 #[cfg(test)]
 mod cross_move_tests;
 pub mod recovery_state;
@@ -392,6 +395,9 @@ impl Coordinator {
         Self::create(roots, false, journal_path)
     }
     fn create(roots: Vec<PathBuf>, user_captured: bool, journal_path: &Path) -> io::Result<Self> {
+        Self::create_journal(roots, user_captured, journal_path, 0)
+    }
+    fn create_journal(roots: Vec<PathBuf>, user_captured: bool, journal_path: &Path, flags: u32) -> io::Result<Self> {
         let parent = journal_path
             .parent()
             .ok_or_else(|| error("journal directory missing"))?;
@@ -400,6 +406,7 @@ impl Coordinator {
             .create_new(true)
             .write(true)
             .share_mode(1)
+            .custom_flags(flags)
             .open(journal_path)?;
         Ok(Self {
             provenance: None,
@@ -743,6 +750,11 @@ impl Coordinator {
                             ItemState::OutcomeUnknown(e.to_string())
                         } else if e.kind() == io::ErrorKind::Interrupted {
                             ItemState::Cancelled
+                        } else if tx.inverse.len() == before
+                            && matches!(request.command, FileCommand::Transfer(_) | FileCommand::DeletePermanent | FileCommand::Recycle)
+                            && mutations::permission_denied(&e)
+                        {
+                            ItemState::Failed(mutations::FILE_ACCESS_DENIED.into())
                         } else {
                             ItemState::Failed(e.to_string())
                         },
@@ -995,8 +1007,17 @@ impl Coordinator {
                         phase: RECYCLE_VERIFY.into(),
                     });
                 }
+                // A writer may deny the read lease before the Shell is even called.
+                // Only these read-only checks can classify a sharing error this way.
+                let read_error = |error: io::Error| {
+                    if matches!(error.raw_os_error(), Some(32 | 33)) && platform::verify(source).is_ok() {
+                        mutations::RecycleRefusal::InUse.retained_error()
+                    } else {
+                        error
+                    }
+                };
                 let pinned = if self.user_captured {
-                    pinned_file::PinnedFile::for_recycle(source)?
+                    pinned_file::PinnedFile::for_recycle(source).map_err(read_error)?
                 } else {
                     None
                 };
@@ -1005,7 +1026,7 @@ impl Coordinator {
                 } else {
                     tree_manifest::Reader::default()
                 };
-                let stamp = reader.recycle(source, cancel, pinned.as_ref().map(|p| &p.input))?;
+                let stamp = reader.recycle(source, cancel, pinned.as_ref().map(|p| &p.input)).map_err(read_error)?;
                 let bytes = tree_bytes(&stamp);
                 let metadata = metadata_bytes(&stamp)?;
                 self.budget(bytes + tx.retained)?;

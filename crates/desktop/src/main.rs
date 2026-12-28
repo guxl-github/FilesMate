@@ -16,6 +16,8 @@ mod chrome;
 mod hidden_files;
 mod hidden_visibility;
 mod operation_feedback_model;
+mod permission_retry;
+mod permission_card;
 mod operation_dialog;
 mod delete_feedback;
 mod notification_card;
@@ -264,7 +266,10 @@ actions!(
 #[derive(Clone, Debug)]
 pub(crate) struct PendingElevation {
     pub id: u64,
-    pub op: fm_platform_windows::elevation::ElevatedOp,
+    pub op: std::sync::Arc<fm_platform_windows::elevation::ElevatedOp>,
+    pub completed: usize,
+    pub total: usize,
+    cut: Option<(u32, isize)>,
     pub reason: String,
 }
 
@@ -273,6 +278,9 @@ fn elevated_op_from_request(
     report: Option<&FileReport>,
 ) -> Option<fm_platform_windows::elevation::ElevatedOp> {
     use fm_platform_windows::elevation::ElevatedOp;
+    if matches!(req.command, FileCommand::Recycle | FileCommand::DeletePermanent | FileCommand::Transfer(_)) {
+        return permission_retry::retry(req, report?);
+    }
     let sources: Vec<PathBuf> = if let Some(report) = report {
         let mut denied = report.items.iter().filter(|item| {
             matches!(&item.state, ItemState::Failed(error)
@@ -288,19 +296,6 @@ fn elevated_op_from_request(
         req.captured.sources.iter().map(|file| file.path.clone()).collect()
     };
     match &req.command {
-        FileCommand::Transfer(OperationKind::Copy) if !sources.is_empty() => {
-            Some(ElevatedOp::Copy {
-                sources,
-                target_dir: req.captured.target.path.clone(),
-            })
-        }
-        FileCommand::Transfer(OperationKind::Move) if !sources.is_empty() => {
-            Some(ElevatedOp::Move {
-                sources,
-                target_dir: req.captured.target.path.clone(),
-            })
-        }
-        FileCommand::Recycle if !sources.is_empty() => Some(ElevatedOp::Recycle { sources }),
         FileCommand::Rename { name } if !sources.is_empty() => Some(ElevatedOp::Rename {
             source: sources[0].clone(),
             new_name: name.clone(),
@@ -328,9 +323,8 @@ struct OperationHub {
     attachment_staging: Option<tempfile::TempDir>,
     pending_elevation: Option<PendingElevation>,
     elevation_running: Option<(
-        std::sync::mpsc::Receiver<Result<fm_platform_windows::elevation::ElevatedOutcome, String>>,
-        Vec<PathBuf>,
-        &'static str,
+        std::sync::mpsc::Receiver<permission_retry::Completion>,
+        PendingElevation,
     )>,
     inbound_moves: std::collections::HashMap<u64,host_collection::inbound_move::PendingMove>,
     inbound_receipts: std::collections::HashMap<u64,(gpui::ExternalMove,bool)>,
@@ -393,6 +387,8 @@ impl OperationHub {
         self.finish_native_move(&report,&history);
         self.operation_completions.push_back(clipboard_paste::Completion::from_report(&report));
         while self.operation_completions.len()>16 {self.operation_completions.pop_front();}
+        let cut_owner = self.cut_paste.filter(|(id, _, _)| *id == report.operation)
+            .map(|(_, _, owner)| owner);
         self.finish_cut_paste(&report);
         self.busy=false;self.conflict=None;self.runtime.operation_finished();self.undo_depth=report.undo_depth;
         if operation_history::recycle_view_changed(&report) {
@@ -431,13 +427,19 @@ impl OperationHub {
             self.terminal_message=None;
             #[cfg(windows)]
             if !from_mcp && attachment_staging.is_none() && !fm_platform_windows::elevation::is_elevated()
-                && fm_platform_windows::elevation::is_access_denied_error(&errors)
+                && !history.outcome_unknown
                 && let Some(req) = &submitted_request
+                && (matches!(req.command, FileCommand::Recycle | FileCommand::Transfer(_) | FileCommand::DeletePermanent)
+                    || fm_platform_windows::elevation::is_access_denied_error(&errors))
                 && let Some(op) = elevated_op_from_request(req, Some(&report))
             {
                 self.pending_elevation = Some(PendingElevation {
                     id: report.operation,
-                    op,
+                    completed: complete,
+                    total: report.items.len(),
+                    cut: cut_owner.and_then(|owner| self.clipboard.as_ref()
+                        .filter(|p| p.is_cut()).map(|p| (p.sequence, owner))),
+                    op: op.into(),
                     reason: errors.clone(),
                 });
             }
@@ -445,6 +447,15 @@ impl OperationHub {
         self.delete_feedback.finish(&report, submitted_request.as_ref(),
             operation_preferences_host::snapshot(cx).operations.notify);
         self.history = Some(history);
+        if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
+            && self.history.as_ref().is_some_and(|h| !h.outcome_unknown)
+            && let Some(request) = &submitted_request
+        {
+            self.delete_feedback.locked_recycle = host_lock_owners::recycle::retry_request(request, &report);
+            if self.delete_feedback.locked_recycle.is_some() && attention.is_empty() {
+                self.delete_feedback.recycle_status = Some((report.operation, self.message.clone()));
+            }
+        }
         // Only a local interactive request can offer a separate irreversible action.
         // A recycle approval (especially one from MCP) never authorizes deletion.
         if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
@@ -480,24 +491,34 @@ impl OperationHub {
             self.pending_elevation = Some(pending);
             return;
         }
-        if self.busy || self.elevation_running.is_some() {
+        if self.history.as_ref().is_some_and(|h| h.outcome_unknown) {
+            self.message = fm_settings::localization::tr("history.file_operations_paused").into();
+            cx.notify();
+            return;
+        }
+        if !self.settings_delete_available() || self.elevation_running.is_some()
+            || self.operation_policy.pending_delete_operation().is_some()
+        {
+            self.pending_elevation = Some(pending);
             self.message = fm_settings::localization::tr("请等待当前文件操作结束").into();
             cx.notify();
             return;
         }
-        let op = pending.op;
+        let op = pending.op.clone();
+        let record = self.runtime.permission_history_writer();
         let label = fm_settings::localization::tr(op.action_label());
-        let affected = op.affected_paths();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("fm-uac-elevation".into())
             .spawn(move || {
-                let _ = tx.send(fm_platform_windows::elevation::run_elevated_op(owner_hwnd, &op));
+                let start = std::time::SystemTime::now();
+                let result = fm_platform_windows::elevation::run_elevated_op(owner_hwnd, &op);
+                let _ = tx.send(permission_retry::Completion::settle(id, &op, result, start, record));
             })
         {
             Ok(_) => {
                 self.busy = true;
-                self.elevation_running = Some((rx, affected, label));
+                self.elevation_running = Some((rx, pending));
                 self.message = fm_settings::localization::format("正在请求管理员权限以{label}…", &[("label", label.to_string())]);
             }
             Err(e) => {
@@ -510,6 +531,11 @@ impl OperationHub {
 
     pub(crate) fn cancel_elevation_retry(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.pending_elevation.as_ref().is_some_and(|p| p.id == id) {
+            if self.pending_elevation.as_ref().is_some_and(|p| p.op.batch().is_some()) {
+                self.message = fm_settings::localization::tr("operation.permission.skipped").into();
+                self.terminal_message = None;
+                self.delete_feedback.permission_retry_result(id, &self.message, false);
+            }
             self.pending_elevation = None;
             self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
             cx.notify();
@@ -517,16 +543,55 @@ impl OperationHub {
     }
 
     fn poll_elevation(&mut self) -> bool {
-        let Some((rx, _, _)) = self.elevation_running.as_ref() else { return false; };
-        let result = match rx.try_recv() {
+        let Some((rx, ..)) = self.elevation_running.as_ref() else { return false; };
+        let permission_retry::Completion { result, history, saved } = match rx.try_recv() {
             Ok(res) => res,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err(fm_settings::localization::tr("管理员操作线程意外结束，请检查目标位置").into())
+                permission_retry::Completion {
+                    result: Err(fm_settings::localization::tr("管理员操作线程意外结束，请检查目标位置").into()),
+                    history: None, saved: false,
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
         };
-        let (_, affected, label) = self.elevation_running.take().unwrap();
+        let (_, pending) = self.elevation_running.take().unwrap();
         self.busy = false;
+        let affected = pending.op.affected_paths();
+        let label = fm_settings::localization::tr(pending.op.action_label());
+        if let Some(sources) = pending.op.batch() {
+            let (mut message, success, refresh) =
+                permission_retry::feedback(pending.op.action_label(), sources.len(), &result);
+            if let Some(update) = history {
+                let displayed = self.history.as_mut().is_some_and(|snapshot| update.update_view(snapshot));
+                if !success && !update.has_unconfirmed() && let Ok(receipt) = &result {
+                    message = fm_settings::localization::format("operation.permission.completed_retained",
+                        &[("done", receipt.succeeded.to_string()), ("kept", receipt.failed.len().to_string())]);
+                }
+                if !saved || !displayed {
+                    message.push_str(" · ");
+                    message.push_str(fm_settings::localization::tr("operation.permission.history_unsaved"));
+                }
+            }
+            if refresh {
+                // Even a missing receipt can mean a partial move. Refresh both
+                // endpoints but never automatically resubmit a batch.
+                self.recycle.invalidate();
+                self.changed_paths = affected;
+                self.resync_required = true;
+                self.revision = self.revision.wrapping_add(1);
+                if matches!(pending.op.as_ref(), fm_platform_windows::elevation::ElevatedOp::Move { .. })
+                    && let Some((sequence, owner)) = pending.cut
+                    && let Ok(receipt) = &result
+                {
+                    self.finish_permission_cut(sequence, owner, sources, receipt);
+                }
+            }
+            self.delete_feedback.permission_retry_result(pending.id, &message, success);
+            self.terminal_message = success.then(|| message.clone());
+            self.message = message;
+            self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+            return true;
+        }
         match result {
             Ok(outcome) => {
                 if outcome.succeeded > 0 {
@@ -544,7 +609,9 @@ impl OperationHub {
                 }
             }
             Err(err) => {
-                self.message = err;
+                self.message = if err == "已取消管理员授权" {
+                    fm_settings::localization::tr("已取消管理员授权").into()
+                } else { err };
                 self.terminal_message = None;
             }
         }
@@ -1808,6 +1875,14 @@ impl Browser {
         cx.observe(&operations, |s, hub, cx| {
             s.poll_operation_focus(cx);
             s.poll_folder_drop_selection(cx);
+            // A history popup opened before manual release holds a copy of
+            // the previous error. Retire only that copy, not a newer notice.
+            if s.show_history && let Some((_, original)) = &hub.read(cx).delete_feedback.recycle_status
+                && hub.read(cx).message == fm_settings::localization::tr("lock.recycle.released")
+            {
+                let original = original.clone();
+                s.history_panel.update(cx, |panel, cx| panel.clear_matching_feedback(&original, cx));
+            }
             let rev = hub.read(cx).revision;
             if rev != s.seen_revision {
                 let installations = if rev == s.seen_revision.wrapping_add(1) && !hub.read(cx).resync_required {
@@ -5902,6 +5977,11 @@ impl Browser {
         );
         let presentation = ui_catalog::from_action_key(id).map(|command| {
             let mut presentation = ui_catalog::resolve(command, state);
+            if id == "toolbar-recycle" {
+                presentation.spec.label = chrome_ui::toolbar_plan::operation_label(
+                    id, presentation.spec.label, self.permanent_toolbar_delete(cx),
+                );
+            }
             if command == ui_catalog::CommandId::Rename
                 && self.tabs[self.active].view.as_ref().is_some_and(|view| view.selected > 1)
             {
@@ -6569,6 +6649,7 @@ impl Render for Browser {
         let context_popup = self.render_file_context(w, &frame, cx);
         let chrome_popup = self.render_chrome_overlay(&frame, w, cx);
         self.accessibility_frame = Some(frame.clone());
+        self.present_recycle_owners(w, cx);
         let lock_owners_popup = self.render_lock_owners(w,cx);
         let properties_popup = self.render_properties(w,cx);
         let command_palette_popup = self.render_command_palette(w, cx);
@@ -8659,7 +8740,7 @@ fn main() {
         std::process::exit(media_controls::waveform_worker());
     }
     #[cfg(windows)]
-    if let Some(code) = fm_platform_windows::elevation::run_helper_if_requested() {
+    if let Some(code) = fm_platform_windows::elevation::run_helper_if_requested(fm_operations::coordinator::run_permission_transfer) {
         std::process::exit(code);
     }
     if let Some(code) = fm_platform_windows::shell_commands::handoff::run_helper_if_requested() {
