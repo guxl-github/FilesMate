@@ -55,9 +55,9 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: history_cross_volume_refusal recycle_access_ permission_retry_ aborted_recycle_does_not_pause
+          cargo test --locked -p fm-operations --lib -- --test-threads=1 cross_move_tests:: recycle_batch_tests:: batch_recycle_rotates_a_busy_journal history_cross_volume_refusal recycle_access_ permission_retry_ aborted_recycle_does_not_pause
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-operations --lib -- --ignored --test-threads=1 --skip two_real_volumes recycle_access_denied_ permission_retry_
+          cargo test --locked -p fm-operations --lib -- --ignored --test-threads=1 --skip two_real_volumes recycle_access_denied_ permission_retry_ large_recycle_200
           if errorlevel 1 exit /b 1
           if defined FM_CROSS_TEST_BASE (
             cargo test --locked -p fm-operations --lib two_real_volumes_ -- --ignored --test-threads=1
@@ -100,6 +100,7 @@ jobs:
           $testTemp = Join-Path $env:RUNNER_TEMP 'filesmate-tests'
           $env:TEMP = $testTemp
           $env:TMP = $testTemp
+          $env:FM_PRIVATE_READ_TEST_ROOT = $testTemp
           $devcmd = $env:FM_VSDEVCMD
           $batch = Join-Path $env:RUNNER_TEMP 'filesmate-tests.cmd'
           $finished = Join-Path $env:RUNNER_TEMP ('filesmate-tests-' + [Guid]::NewGuid().ToString('N') + '.ok')
@@ -107,19 +108,23 @@ jobs:
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests::
+          cargo test --locked -p fm-platform-windows --lib -- --test-threads=1 native_drag::tests::p0_ native_drag::inbound_receipt_tests:: elevation::tests:: recycle_access_ permission_retry_ shell_observation::tests:: home::eject:: recycle_probe:: recycle_diagnostics:: game_mode_compares_client_edges game_mode_skips_shell_surfaces shell_reveal::tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-platform-windows --lib recycle_access_worker_checks -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
-          cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: operation_progress:: copy_pause_runtime::tests::
+          cargo test --locked -p fm-application --lib -- --test-threads=1 inbound_move::tests:: file_drop:: input_path::tests:: operation_progress:: copy_pause_runtime::tests::
           if errorlevel 1 exit /b 1
           cargo test --locked -p fm-settings --lib localization::
           if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-index --features experimental-native-filename-index --lib native_filename_index::
           if errorlevel 1 exit /b 1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-directory -p fm-application --features fm-application/experimental-native-filename-index,fm-application/experimental-compact-hot-display --lib -- --test-threads=1 name_order:: pinyin:: alphabet_jump:: view_projection::tests:: date_first_page:: provisional_page_interleaves_ search_rows::tests:: stable_click_actor_tests::file_focus_
+          if errorlevel 1 exit /b 1
           cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
           if errorlevel 1 exit /b 1
-          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_ quick_interaction::tests:: quick_navigation::tests::
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust -- --test-threads=1 cross_move_rejection_is_localized clipboard_transfer:: drag_destination:: recycle_access_ permission_retry_ quick_interaction::tests:: quick_navigation::tests:: workspace_policy::home::drive_eject:: eject_progress_and_retry removable_recycle_tests:: space_scan_continuation_ space_scan_release_ notification_card::slot:: launcher_apps::pinyin:: alphabet_rail:: directory_sort::
+          if errorlevel 1 exit /b 1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --bin filesmate-rust eject_releases_the_cached_sqlite_reader_only_on_the_target_volume -- --ignored --test-threads=1
           if errorlevel 1 exit /b 1
           >"$finished" echo passed
           "@ | Set-Content -LiteralPath $batch -Encoding ascii

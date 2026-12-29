@@ -721,7 +721,10 @@ impl Coordinator {
             }
             let before = tx.inverse.len();
             let cross = moves.take(source.as_ref());
-            let outcome = self.one(request, content, item, cancel, &mut progress, &mut conflict, &mut tx, cross.as_ref());
+            let trace = source.as_ref().filter(|_| matches!(request.command, FileCommand::Recycle))
+                .and_then(|s| mutations::recycle_diagnostics::begin(intent.id, item, s));
+            let outcome = self.one(request, content, &report, cancel, &mut progress, &mut conflict, &mut tx, cross.as_ref());
+            let os_error = outcome.as_ref().err().and_then(io::Error::raw_os_error);
             let receipt = match outcome {
                 Ok((destination, removed, state)) => ItemReceipt {
                     item,
@@ -775,6 +778,9 @@ impl Coordinator {
                 if let Some(d) = &receipt.destination {
                     report.changed.push(d.clone());
                 }
+            }
+            if let Some(trace) = trace {
+                trace.finish(&receipt, self.uncertain, os_error);
             }
             report.items.push(receipt);
             if self.log(serde_json::json!({"event":"item","operation":intent.id,"receipt":report.items.last()})).is_err() { self.uncertain=true; tx.blocked=true; }
@@ -902,7 +908,7 @@ impl Coordinator {
         &mut self,
         request: &FileRequest,
         content: Option<&[u8]>,
-        item: usize,
+        report: &FileReport,
         cancel: &Cancel,
         progress: &mut impl FnMut(OperationProgress),
         conflict: &mut impl FnMut(FileConflict) -> ConflictChoice,
@@ -910,6 +916,7 @@ impl Coordinator {
         cross: Option<&cross_move::Tree>,
     ) -> io::Result<(Option<LocatedFile>, bool, ItemState)> {
         let intent = &request.captured;
+        let item = report.items.len();
         progress(OperationProgress {
             operation: intent.id,
             detail: Some(OperationProgressDetail::ItemStarted { index: item,
@@ -990,8 +997,9 @@ impl Coordinator {
             FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => {
                 let source = &intent.sources[item];
                 self.recycle_sample(source)?;
+                mutations::recycle_diagnostics::route("direct_candidate");
                 if self.user_captured
-                    && let Some(retired) = self.recycle_direct(request, tx, source, cancel)?
+                    && let Some(retired) = self.recycle_direct(request, tx, source, cancel, report)?
                 {
                     let destination = retired.record.item.clone();
                     tx.retained += retired.record.size;
@@ -1007,6 +1015,7 @@ impl Coordinator {
                         phase: RECYCLE_VERIFY.into(),
                     });
                 }
+                mutations::recycle_diagnostics::route("proof");
                 // A writer may deny the read lease before the Shell is even called.
                 // Only these read-only checks can classify a sharing error this way.
                 let read_error = |error: io::Error| {
@@ -1031,7 +1040,8 @@ impl Coordinator {
                 let metadata = metadata_bytes(&stamp)?;
                 self.budget(bytes + tx.retained)?;
                 self.metadata_budget(tx, metadata)?;
-                self.recycle_lifecycle_budget(request, tx, metadata)?;
+                self.recycle_item_budget(request, tx, metadata, Some(report))?;
+                mutations::recycle_diagnostics::route("verify_before_shell");
                 let retired = self.saved_with_proof(source, stamp, pinned.as_ref(), reader, cancel)?;
                 let destination = retired.saved.shell.file.clone();
                 tx.retained += bytes;

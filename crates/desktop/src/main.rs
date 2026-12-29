@@ -26,6 +26,7 @@ mod recursive_defaults;
 mod tree_disclosure;
 mod directory_click_intent;
 mod directory_focus;
+mod shell_reveal;
 mod tab_admission;
 mod columns;
 mod file_compression;
@@ -883,6 +884,9 @@ impl OperationHub {
             None
         };
         if let Some((reason, message)) = blocked {
+            if matches!(request.command, FileCommand::Recycle) {
+                debug_console::recycle_gate(request.captured.id, reason);
+            }
             record(serde_json::json!({
                 "event": "file_operation_blocked", "id": request.captured.id, "reason": reason,
                 "shell_phase": format!("{:?}", self.shell.controller.phase()),
@@ -8944,6 +8948,15 @@ fn main() {
         startup_error::exit("测试配置归属", &error, &exe);
     }
     let data_dir = profile.data_directory.clone();
+    // Wait for single-instance ownership, not for settings, index or GPU
+    // initialization. A forwarding process must never steal the selection.
+    let launch_selection = if normal_read_scope && !review_only && compact_launch.is_none()
+        && matches!(&launch_target, LaunchTarget::Path(_))
+    {
+        open_target.as_ref().and_then(shell_reveal::PendingSelection::begin)
+    } else {
+        None
+    };
     let update_owner = updates::owner(&exe, &profile);
     diagnostics::set_profile(&data_dir);
     #[cfg(all(windows, feature = "experimental-native-filename-index"))]
@@ -9218,7 +9231,7 @@ fn main() {
         } else {
             primary
         };
-        workspace_policy::install_initial_launch(launch_target, cx);
+        workspace_policy::install_initial_launch(launch_target, launch_selection, cx);
         updates::install(update_owner, ops.clone(), cx);
         app_lifecycle::install(ops.clone(),activation,review_only,cx);
         app_lifecycle::install_mcp_bridge(&mcp_settings_dir, &mcp_data_dir, cx);

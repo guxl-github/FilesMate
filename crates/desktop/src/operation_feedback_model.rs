@@ -7,6 +7,8 @@ pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progr
         else if is_clipboard_prepared(message)
             || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message)
             || fm_settings::localization::is_text("lock.recycle.released", message)
+            || fm_settings::localization::is_text("drive.eject.working", message)
+            || fm_settings::localization::is_text("drive.eject.done", message)
             || fm_settings::localization::is_text("operation.permanent_delete_cancelled", message) {Kind::Prepared}
         else if terminal==Some(message) {Kind::Completion} else {Kind::Notice};
     let label=match kind {
@@ -214,12 +216,35 @@ pub(crate) fn recycle_stage(progress: &fm_contracts::FileOperationProgress) -> O
     }))
 }
 
+/// Selection capture has already rejected the whole batch. Translate only
+/// its exact size errors, without changing the selection or retrying a prefix.
+pub(crate) fn recycle_capture_error(error: String) -> String {
+    let limit = fm_contracts::DIRECTORY_OPERATION_LIMIT;
+    if error == "captured sources exceed bounded message; no partial execution" {
+        return fm_settings::localization::tr("operation.recycle.path_limit").into();
+    }
+    let marker = format!("operation limit {limit}; no partial execution");
+    if error == marker || error.split_once(" selected; ").is_some_and(|(count, rest)| {
+        rest == marker && count.parse::<usize>().is_ok_and(|n| n > limit)
+    }) {
+        return fm_settings::localization::format(
+            "operation.recycle.selection_limit", &[("limit", limit.to_string())],
+        );
+    }
+    error
+}
+
 fn retained_key(error: &str) -> Option<&'static str> {
     Some(match error {
         TREE_LIMIT => "operation.history.tree_limit",
         TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
-        RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
+        RECYCLE_HISTORY_REFUSAL
+        | "complete Recycle/Undo recovery reservation exhausted; no recycling"
+        | "complete Recycle/Undo independent recovery reservation unavailable; no recycling"
+            => "operation.recycle.history_capacity",
         fm_platform_windows::mutations::RECYCLE_IN_USE => "文件正被占用",
+        fm_platform_windows::mutations::RECYCLE_FAILED => "operation.recycle.native_refusal",
+        fm_platform_windows::mutations::RECYCLE_REMOVABLE => "operation.recycle.removable_retained",
         fm_platform_windows::mutations::RECYCLE_ACCESS_DENIED => "operation.recycle.access_denied",
         fm_platform_windows::mutations::FILE_ACCESS_DENIED => "operation.permission.denied",
         fm_operations::coordinator::permission_history::RETRY_RETAINED => "operation.permission.retained",
@@ -268,7 +293,12 @@ pub(crate) fn unconfirmed_recycle_message(message: &str) -> Option<&'static str>
     let (code, _) = raw.split_once(
         "; Shell omitted the per-item receipt; frozen recovery observation retained: resolved=None, raw=None,"
     )?;
+    // windows::core::Error can include a localized message before the HRESULT.
+    // Parse only the aggregate status, never the file name or recovery details.
+    let code = code.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        .map_or(code, |(_, hr)| hr);
     Some(fm_settings::localization::tr(match code {
+        "0x80004005" => "结果未确认，请先检查原位置和回收站。",
         "0x80270002" | "0x80270021" | "0x80270022" | "0x80070005" | "0x800702E4" => "operation.recycle.access_unconfirmed",
         "0x80270027" | "0x80070020" => "operation.recycle.in_use_unconfirmed",
         _ => return None,
@@ -302,7 +332,7 @@ pub(crate) fn recycle_in_use(item: &fm_contracts::ItemReceipt) -> bool {
 
 pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
     !item.source_removed && matches!(&item.state, fm_contracts::ItemState::Failed(error) if matches!(
-        error.as_str(), fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED
+        error.as_str(), fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED | fm_platform_windows::mutations::RECYCLE_FAILED
     ))
 }
 
@@ -319,6 +349,7 @@ pub(crate) fn recycle_failure(
         OVER_CAPACITY => Some(RecycleFailure::TooLarge),
         INSUFFICIENT_SPACE => Some(RecycleFailure::InsufficientSpace),
         fm_platform_windows::mutations::RECYCLE_UNAVAILABLE => Some(RecycleFailure::Unavailable),
+        fm_platform_windows::mutations::RECYCLE_REMOVABLE => Some(RecycleFailure::RemovableBin),
         _ => None,
     }
 }
@@ -428,7 +459,7 @@ pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, n
     if !matches!(report.command, FileCommand::Recycle) {
         return false;
     }
-    if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED) {
+    if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED | fm_platform_windows::mutations::RECYCLE_FAILED) {
         return report.items.iter().any(recycle_native_refusal);
     }
     if unconfirmed_recycle_message(notice).is_some() {
@@ -461,6 +492,52 @@ mod recycle_feedback_tests {
         FileReport { operation:1, command:FileCommand::Recycle, items, undo_depth:0, changed:vec![] }
     }
     #[test]
+    fn recycle_access_oversized_selections_are_localized_before_dispatch() {
+        use fm_settings::localization::{Language, format_at, lookup, tr};
+        let limit = fm_contracts::DIRECTORY_OPERATION_LIMIT;
+        let key = "operation.recycle.selection_limit";
+        for language in Language::ALL {
+            assert!(lookup(language, "operation.recycle.path_limit").is_some());
+            assert!(lookup(language, key).is_some());
+            let rendered = format_at(language, key, &[("limit", limit.to_string())]);
+            assert!(rendered.contains(&limit.to_string()) && !rendered.contains("{limit}"));
+        }
+        let error = format!("operation limit {limit}; no partial execution");
+        assert!(recycle_capture_error(format!("{} selected; {error}", limit + 1)).contains(&limit.to_string()));
+        assert_eq!(recycle_capture_error(format!("{} selected; {error}", limit + 1)), recycle_capture_error(error.clone()));
+        assert_eq!(recycle_capture_error("captured sources exceed bounded message; no partial execution".into()),
+            tr("operation.recycle.path_limit"));
+        for raw in [format!("1 selected; {error}"), format!("1025 selected; {error} (other)")] {
+            assert_eq!(recycle_capture_error(raw.clone()), raw);
+        }
+    }
+
+    #[test]
+    fn recycle_access_history_limit_is_not_a_full_bin_or_permission_request() {
+        use fm_settings::localization::{Language, lookup, tr};
+        let key = "operation.recycle.history_capacity";
+        for language in Language::ALL {
+            assert!(lookup(language, key).is_some_and(|text| !text.is_empty()));
+        }
+        for error in [
+            RECYCLE_HISTORY_REFUSAL,
+            "complete Recycle/Undo recovery reservation exhausted; no recycling",
+            "complete Recycle/Undo independent recovery reservation unavailable; no recycling",
+        ] {
+            let failed = item(ItemState::Failed(error.into()), false);
+            let mut items = vec![item(ItemState::Complete, true); 18];
+            items.resize(72, failed.clone());
+            let partial = report(items);
+            assert_eq!(recycle_error_details(&partial), [tr(key)]);
+            assert_eq!(file_failure(&failed), Some(tr(key)));
+            assert!(recycle_attention_is_localized(&partial, error));
+            assert!(!capacity_check(&failed) && recycle_failure(&failed).is_none());
+            assert!(retained_message(&item(ItemState::OutcomeUnknown(error.into()), false)).is_none());
+            assert!(retained_message(&item(ItemState::Failed(error.into()), true)).is_none());
+        }
+    }
+
+    #[test]
     fn recycle_access_sharing_is_localized_without_reclassifying_an_old_unknown_outcome() {
         use fm_platform_windows::mutations::RECYCLE_IN_USE;
         use fm_settings::localization::{Language, lookup, tr};
@@ -487,6 +564,31 @@ mod recycle_feedback_tests {
             assert!(!recycle_attention_is_localized(&r, code));
             assert!(unconfirmed_recycle_message(&stale.replace(code, "0x80270028")).is_none());
         }
+    }
+
+    #[test]
+    fn recycle_access_unspecified_never_offers_retry_or_promotes_old_unknown_outcomes() {
+        use fm_platform_windows::mutations::RECYCLE_FAILED;
+        use fm_settings::localization::{Language, lookup, tr};
+        for lang in Language::ALL {
+            for key in ["operation.recycle.native_refusal", "结果未确认，请先检查原位置和回收站。"] {
+                assert!(lookup(lang, key).is_some(), "{lang:?} {key}");
+            }
+        }
+        let retained = item(ItemState::Failed(RECYCLE_FAILED.into()), false);
+        assert!(recycle_native_refusal(&retained));
+        assert!(recycle_failure(&retained).is_none());
+        assert!(!recycle_in_use(&retained));
+        assert_eq!(file_failure(&retained), Some(tr("operation.recycle.native_refusal")));
+        let stale = r#"Shell aggregate outcome: 未指定的错误 (0x80004005); Shell omitted the per-item receipt; frozen recovery observation retained: resolved=None, raw=None, intended="H:\\Recordings"; no retry"#;
+        let unknown = item(ItemState::OutcomeUnknown(stale.into()), false);
+        assert_eq!(file_failure(&unknown), Some(tr("结果未确认，请先检查原位置和回收站。")));
+        assert!(!recycle_native_refusal(&unknown));
+        assert!(retained_message(&unknown).is_none());
+        let r = report(vec![retained, unknown]);
+        assert!(recycle_attention_is_localized(&r, stale));
+        assert!(recycle_attention_is_localized(&r, RECYCLE_FAILED));
+        assert!(unconfirmed_recycle_message("H:/name (0x80004005)").is_none());
     }
 
     #[test]
@@ -600,6 +702,30 @@ mod recycle_feedback_tests {
         result.items[2].state = ItemState::OutcomeUnknown(OVER_CAPACITY.into());
         assert!(alternative(&result).is_none());
         assert!(!recycle_cancelled_cleanly(&result));
+        let removable = fm_platform_windows::mutations::RECYCLE_REMOVABLE;
+        result.items[2].state = ItemState::Failed(removable.into());
+        assert_eq!(alternative(&result).unwrap().1, RecycleFailure::Unavailable);
+        assert_eq!(alternative(&result).unwrap().0.captured.sources, [source(2), source(3)]);
+        result.items[1].state = ItemState::Failed("unrelated failure".into());
+        let (retry, reason) = alternative(&result).unwrap();
+        assert_eq!(reason, RecycleFailure::RemovableBin);
+        assert_eq!(retry.captured.sources, [source(3)]);
+        assert!(recycle_attention_is_localized(&result, removable));
+        assert_eq!(file_failure(&result.items[2]), Some(fm_settings::localization::tr("operation.recycle.removable_retained")));
+        assert!(!recycle_in_use(&result.items[2]));
+        result.items[2].destination = Some(source(7));
+        assert!(alternative(&result).is_none());
+        result.items[2].destination = None;
+        result.items[2].undoable = true;
+        assert!(alternative(&result).is_none());
+        result.items[2].undoable = false;
+        result.items[1].state = ItemState::Failed(INSUFFICIENT_SPACE.into());
+        let generic = fm_platform_windows::mutations::RECYCLE_FAILED;
+        result.items[2].state = ItemState::Failed(generic.into());
+        assert!(recycle_native_refusal(&result.items[2]));
+        assert!(!recycle_in_use(&result.items[2]));
+        assert!(recycle_failure(&result.items[2]).is_none());
+        assert_eq!(alternative(&result).unwrap().0.captured.sources, [source(2)]);
         result.items[2].state = ItemState::Failed(fm_platform_windows::mutations::RECYCLE_ABORTED.into());
         result.items[1].destination = Some(source(5));
         assert!(alternative(&result).is_none());
