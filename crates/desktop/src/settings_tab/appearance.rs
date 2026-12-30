@@ -14,6 +14,7 @@ pub(crate) struct RevealRequest {
 
 pub(crate) enum SettingsActionState {
     Checked(bool),
+    MenuChoice(bool),
     Expanded(bool),
     Primary,
 }
@@ -79,6 +80,9 @@ pub(crate) struct SettingsUi {
     pub history_period_scroll: ScrollHandle,
     pub unsaved_skin: Option<fm_settings::skin::SkinDocument>,
     pub startup_picker: Option<Task<()>>,
+    pub compat_picker: Option<Task<()>>,
+    pub compat_selected: Option<String>,
+    pub compat_notice: Option<&'static str>,
     pub default_pin_locations: Option<[Option<fm_contracts::LocatedFile>; fm_settings::DefaultPinnedFolder::ALL.len()]>,
     pub default_pin_lookup: Option<Task<()>>,
     pub picker_open: Option<u64>,
@@ -281,6 +285,9 @@ impl SettingsUi {
             history_period: None, history_selection: Default::default(), history_marquee: Default::default(), history_period_scroll: ScrollHandle::new(),
             unsaved_skin: None,
             startup_picker: None,
+            compat_picker: None,
+            compat_selected: None,
+            compat_notice: None,
             default_pin_locations: None,
             default_pin_lookup: None,
             picker_open: None,
@@ -343,7 +350,7 @@ impl Browser {
             if ui.input != SettingsInput::Keyboard { ui.input = SettingsInput::Keyboard; cx.notify(); }
         }))
     }
-    fn settings_keyboard_focus(&self, cx: &App) -> bool {
+    pub(super) fn settings_keyboard_focus(&self, cx: &App) -> bool {
         self.active_settings_presentation().is_none_or(|page| page.read(cx).input.focus_visible())
     }
     pub(crate) fn settings_visual_action(
@@ -385,11 +392,13 @@ impl Browser {
         });
         // Radio cards merge keyboard focus into their existing edge. Selection
         // keeps the shared one-point border; focus strengthens that same border.
+        // Menu rows have their own keyboard marker inside the leading inset.
         let merged_focus = matches!(role, Role::RadioButton);
+        let menu_choice = matches!(state, SettingsActionState::MenuChoice(_));
         let keyboard_focus = self.settings_keyboard_focus(cx);
         let route_key = match state {
             SettingsActionState::Expanded(_) => "settings-disclosure",
-            SettingsActionState::Checked(_) | SettingsActionState::Primary => "settings-control",
+            SettingsActionState::Checked(_) | SettingsActionState::MenuChoice(_) | SettingsActionState::Primary => "settings-control",
         };
         let primary = matches!(state, SettingsActionState::Primary);
         let tone = if primary { ui_style::button::Tone::Primary } else { ui_style::button::Tone::Quiet };
@@ -398,7 +407,7 @@ impl Browser {
             .id(("settings-action", id))
             .track_focus(&focus)
             .tab_stop(enabled)
-            .when(enabled && merged_focus && keyboard_focus, |d| {
+            .when(enabled && merged_focus && keyboard_focus && !menu_choice, |d| {
                 d.focus(|style| style.border_color(rgb(t.focus)))
             })
             .when(enabled, |d| d.cursor_pointer())
@@ -439,7 +448,7 @@ impl Browser {
             self.accessibility_frame.as_ref().expect("settings frame"),
         ).disabled(!enabled).focus_outline(keyboard_focus && !merged_focus);
         match state {
-            SettingsActionState::Checked(value) => element.checked(value),
+            SettingsActionState::Checked(value) | SettingsActionState::MenuChoice(value) => element.checked(value),
             SettingsActionState::Expanded(value) => element.expanded(value),
             SettingsActionState::Primary => element,
         }
@@ -456,7 +465,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
-        let m = ui_style::Metrics::new(&t);
         let d = self.settings_design(cx);
         self.settings_visual_action(
             id,
@@ -473,11 +481,11 @@ impl Browser {
                 .gap(px(d.card_gap))
                 .px(px(d.card_gap))
                 .py(px(d.card_gap / 3.))
-                .rounded(px(m.card_radius))
+                .rounded(px(ui_style::control_corner_radius(&t)))
                 .border_1()
-                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
-                .bg(ui_style::surface(&t, t.panel))
-                .shadow(vec![ui_style::elevation::control(&t)])
+                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+                .bg(ui_style::surface(&t, t.raised))
+                .text_size(px(d.field))
                 .child(
                     div()
                         .flex_1()

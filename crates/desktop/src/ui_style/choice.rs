@@ -117,7 +117,7 @@ impl Element for ChoiceBackground {
             w.paint_quad(fill(bounds,super::surface(&self.group.theme,self.group.theme.panel)));
         }
         if self.group.card_surfaces {
-            let t=&self.group.theme;let radius=px(Metrics::new(t).control_radius.min(8.5));
+            let t=&self.group.theme;let radius=px(super::control_corner_radius(t));
             let mask_bounds = Bounds::new(
                 point(bounds.left() - px(2.), bounds.top() - px(2.)),
                 size(bounds.size.width + px(4.), bounds.size.height + px(4.)),
@@ -130,7 +130,7 @@ impl Element for ChoiceBackground {
             });
         }
         if let Some(b)=*selection {
-            let t=&self.group.theme; let radius=px(self.group.menu_radius.unwrap_or_else(||if self.group.navigation {Metrics::new(t).row_radius} else {Metrics::new(t).control_radius.min(8.5)}));
+            let t=&self.group.theme; let radius=px(self.group.menu_radius.unwrap_or_else(||if self.group.navigation {Metrics::new(t).row_radius} else {super::control_corner_radius(t)}));
             // Inflate clip mask by 2px for non-scrolling groups so borders and shadows
             // are never shaved off on the left/bottom edges at fractional DPI scales.
             let mask_bounds = if self.group.underline {
@@ -165,8 +165,9 @@ impl Element for ChoiceBackground {
                 } else if self.group.menu_radius.is_some() {
                     w.paint_quad(fill(b,super::role_surface(t,super::SurfaceRole::FileSelected)).corner_radii(radius));
                 } else {
-                    if !self.group.navigation { w.paint_shadows(b,radius.into(),&[choice_shadow(t)]); }
-                    w.paint_quad(fill(b,choice_tint(t,true)).corner_radii(radius).border_widths(px(if self.group.navigation||self.group.card_surfaces {0.} else {1.})).border_color(rgb(t.accent)));
+                    if self.group.card_surfaces && !self.group.navigation { w.paint_shadows(b,radius.into(),&[choice_shadow(t)]); }
+                    w.paint_quad(fill(b,choice_tint(t,true)).corner_radii(radius).border_widths(px(if self.group.navigation||self.group.card_surfaces {0.} else {1.}))
+                        .border_color(rgb(super::choice_outline(t, true))));
                     if self.group.navigation {
                         let bar_h = (b.size.height * 0.46).clamp(px(10.), px(20.));
                         let bar_y = b.top() + (b.size.height - bar_h) * 0.5;

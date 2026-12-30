@@ -333,6 +333,7 @@ impl Browser {
             .when(!include_export && !ready, |body| body.child(self.settings_subtitle(tr("profile.backup.import"), cx)))
             .when(ready, |body| body.child(
                 buttons()
+                    .when(!include_export, |buttons| buttons.flex_col())
                     .when(include_export, |buttons| buttons.child(self.settings_button(
                         913_220,
                         tr("profile.backup.export"),
@@ -410,7 +411,7 @@ impl Browser {
         let state = cx.try_global::<State>()?;
         let visible = state.activity_visible;
         let page = state.activity_page;
-        let gap = px(self.settings_design(cx).card_gap / 2.);
+        let gap = px(self.settings_design(cx).choice_gap());
         let mut panel =
             div()
                 .w_full()
