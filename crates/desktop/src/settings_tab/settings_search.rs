@@ -26,6 +26,16 @@ enum RevealPhase {
     Active,
 }
 
+impl State {
+    // Use the same post-layout scroll and focus pass when a card changes height.
+    pub(super) fn reveal_card(&mut self, category: Category, card: &'static str, control: Option<u64>, focus: FocusHandle) {
+        self.reveal = Some(Reveal {
+            destination: Destination { category, card: Some(card), control },
+            focus, phase: RevealPhase::Position,
+        });
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     selection: Option<(String, usize)>,
@@ -81,6 +91,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("递归默认层数", "深度 层数 展开 recursive depth", Category::ViewPreview, RECURSIVE_DEPTH, Some(533)),
     ("字母定位", "A-Z 字母索引 字母表 拼音 首字母 悬停展开 始终展开 自动隐藏 關閉字母定位 懸停展開 一直展開 マウスを乗せて展開 常に展開 alphabet letter index expand on hover always expanded", Category::ViewPreview, ALPHABET, Some(717_119)),
     ("alphabet.hide_in_split", "字母定位 字母索引 字母表 分窗 分栏 alphabet split panes", Category::ViewPreview, super::view_page::ALPHABET_SPLIT, Some(717_124)),
+    ("tool.title", "自定义命令 第三方应用集成 快捷编辑 右键菜单 外部预览 自訂命令 外部預覽 快速編輯 カスタムコマンド 外部アプリ プレビュー custom command app integration external preview editor actions context menu shortcut CitePix OCR QuickLook PotPlayer", Category::ViewPreview, "settings-external-tools", Some(5_910_001)),
     ("快速预览", "空格 space preview quicklook", Category::ViewPreview, "settings-quick-preview", Some(53989)),
     ("详情与搜索结果列", "列 详情 结果 位置 创建 扩展 属性 路径 columns", Category::ViewPreview, "settings-column-order", None),
     ("高级标签页", "固定标签页 锁定标签页 非活动标签页 二级标签页 分栏标签页 advanced tabs pin inactive panes", Category::General, "settings-advanced-tabs", Some(53414)),
@@ -130,6 +141,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("构建状态与位置管理", "索引状态 索引进度 故障恢复 重启索引服务 rebuild index status index service recovery", Category::SearchIndex, "settings-index-status", None),
     ("右键菜单", "菜单编辑 Windows扩展 更多操作 第三方 集成 显示完整 Windows 菜单 context menu edit context commands extensions", Category::Toolbar, "toolbar-context-menu", None),
     ("compat.title", "应用兼容性 兼容模式 应用规则 暂停启动器快捷键 插件 另存为 系统对话框 应用例外 應用程式相容性 應用程式規則 暫停啟動器快速鍵 外掛 另存新檔 系統對話方塊 app compatibility per-app override plugins native file dialogs pause launcher shortcut save as exceptions SOLIDWORKS sldworks.exe CAD アプリの互換性 プラグイン 例外 ファイルダイアログ ランチャーのショートカット 名前を付けて保存", Category::General, "settings-app-compat", Some(5_870_000)),
+    ("新版功能介绍", "新版功能介绍 新版功能介紹 What's new release notes 新機能", Category::General, "settings-language", Some(53512)),
 ];
 
 fn normalized_query(text: &str) -> String {
@@ -469,6 +481,16 @@ impl Browser {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn whats_new_label_finds_the_release_notes_button_in_every_language() {
+        use fm_settings::localization::{Language, text};
+        for language in Language::ALL {
+            let label = text(language, "新版功能介绍");
+            assert!(results(&label.to_lowercase()).iter().any(|item|
+                item.destination.control == Some(53512)), "{label}");
+        }
+    }
 
     #[test]
     fn setup_layout_names_find_the_pinned_grid_setting_in_all_languages() {
